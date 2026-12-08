@@ -19,7 +19,6 @@ std::string PercentDecode(std::string_view value);
 std::string UrlEncodePath(std::string_view value);
 std::string DecodeUrlEntities(std::string_view value);
 std::optional<std::string> NormalizeSafeRelativeUrlPath(std::string_view value);
-bool IsSafeRelativeUrlPath(std::string_view value);
 std::optional<std::filesystem::path> ResolveSafeRelativePath(
     const std::filesystem::path& baseDirectory,
     std::string_view urlPath);

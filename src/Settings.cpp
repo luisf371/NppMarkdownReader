@@ -53,17 +53,25 @@ void SettingsStore::Save() const {
     if (values_.theme == ThemeMode::Light) theme = L"light";
     else if (values_.theme == ThemeMode::Dark) theme = L"dark";
 
-    WritePrivateProfileStringW(L"Reader", L"Theme", theme, iniPath_.c_str());
-    WritePrivateProfileStringW(L"Reader", L"FontSize", std::to_wstring(values_.fontSizePx).c_str(), iniPath_.c_str());
-    WritePrivateProfileStringW(L"Reader", L"ContentWidth", std::to_wstring(values_.contentWidthPx).c_str(), iniPath_.c_str());
-    WritePrivateProfileStringW(L"Reader", L"ShowHeader", values_.showHeader ? L"1" : L"0", iniPath_.c_str());
-    WritePrivateProfileStringW(L"Reader", L"ShowToc", values_.showToc ? L"1" : L"0", iniPath_.c_str());
-    WritePrivateProfileStringW(L"Reader", L"AlignLeft", values_.alignLeft ? L"1" : L"0", iniPath_.c_str());
-    WritePrivateProfileStringW(L"Reader", L"FillWidth", values_.fillWidth ? L"1" : L"0", iniPath_.c_str());
-    WritePrivateProfileStringW(L"Reader", L"AllowRemoteImages", values_.allowRemoteImages ? L"1" : L"0", iniPath_.c_str());
     wchar_t lineHeight[32]{};
     swprintf_s(lineHeight, L"%.2f", values_.lineHeight);
-    WritePrivateProfileStringW(L"Reader", L"LineHeight", lineHeight, iniPath_.c_str());
+
+    // One write for the whole section: each WritePrivateProfileString call
+    // rewrites the file, and this runs on every settings change.
+    std::wstring section;
+    const auto add = [&section](const wchar_t* key, const std::wstring& value) {
+        section.append(key).append(L"=").append(value).push_back(L'\0');
+    };
+    add(L"Theme", theme);
+    add(L"FontSize", std::to_wstring(values_.fontSizePx));
+    add(L"ContentWidth", std::to_wstring(values_.contentWidthPx));
+    add(L"ShowHeader", values_.showHeader ? L"1" : L"0");
+    add(L"ShowToc", values_.showToc ? L"1" : L"0");
+    add(L"AlignLeft", values_.alignLeft ? L"1" : L"0");
+    add(L"FillWidth", values_.fillWidth ? L"1" : L"0");
+    add(L"AllowRemoteImages", values_.allowRemoteImages ? L"1" : L"0");
+    add(L"LineHeight", lineHeight);
+    WritePrivateProfileSectionW(L"Reader", section.c_str(), iniPath_.c_str());
 }
 
 } // namespace nppmr

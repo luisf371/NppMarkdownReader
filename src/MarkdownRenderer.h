@@ -32,7 +32,7 @@ public:
     RenderResult Render(std::string_view markdown, const RenderOptions& options) const;
 
     // Public for focused unit tests and future render backends.
-    static std::string RewriteGeneratedUrls(std::string html, const RenderOptions& options);
+    static std::string RewriteGeneratedUrls(std::string_view html, const RenderOptions& options);
 };
 
 } // namespace nppmr

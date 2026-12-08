@@ -43,7 +43,7 @@ Owns application state and coordinates Notepad++:
 Calls MD4C's HTML renderer with GitHub-style extensions and raw HTML disabled. It then rewrites generated `href` and `src` values into one of three categories:
 
 1. allowed external URL;
-2. internal `https://document.local/...` URL for a safe relative path;
+2. internal `https://document.localhost/...` URL for a safe relative path;
 3. blocked placeholder.
 
 It wraps the fragment in a complete HTML page with an embedded-origin CSS/JavaScript policy, theme variables, title, and initial scroll ratio.
@@ -71,13 +71,13 @@ Loads and writes a small INI file under Notepad++'s plugin configuration directo
 
 ## Internal origins
 
-- `https://reader.local/document` — generated HTML.
-- `https://reader.local/reader.css` — embedded reader stylesheet.
-- `https://reader.local/reader.js` — embedded trusted script.
-- `https://reader.local/blocked-image.svg` — embedded blocked/unavailable image.
-- `https://document.local/<encoded-relative-path>` — intercepted local resource identifier.
+- `https://reader.localhost/document` — generated HTML.
+- `https://reader.localhost/reader.css` — embedded reader stylesheet.
+- `https://reader.localhost/reader.js` — embedded trusted script.
+- `https://reader.localhost/blocked-image.svg` — embedded blocked/unavailable image.
+- `https://document.localhost/<encoded-relative-path>` — intercepted local resource identifier.
 
-These are synthetic origins. The plugin responds through WebView2 resource interception; it does not run a network server.
+These are synthetic origins. The plugin responds through WebView2 resource interception; it does not run a network server. They use the `.localhost` suffix because Chromium answers it without a name lookup (RFC 6761); a `.local` name made Windows spend about a second on a failing lookup before the page could load its stylesheet and script.
 
 ## Document lifecycle
 

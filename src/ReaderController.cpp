@@ -22,7 +22,7 @@
 #include <vector>
 
 #ifndef NPPMR_VERSION_STRING
-#define NPPMR_VERSION_STRING L"0.1.0-dev"
+#define NPPMR_VERSION_STRING L"0.1.1-dev"
 #endif
 
 namespace nppmr {
@@ -116,6 +116,16 @@ int ReaderController::ActiveView() const {
     return view == SUB_VIEW ? SUB_VIEW : MAIN_VIEW;
 }
 
+// Clicking into a reader does not make its view current in Notepad++, because
+// the overlay covers the editor that would normally take focus. A command run
+// while a reader holds the keyboard focus therefore targets that reader.
+int ReaderController::CommandView() const {
+    for (int view = MAIN_VIEW; view <= SUB_VIEW; ++view) {
+        if (hosts_[view] && hosts_[view]->IsVisible() && hosts_[view]->HasFocus()) return view;
+    }
+    return ActiveView();
+}
+
 HWND ReaderController::ScintillaForView(const int view) const {
     return view == SUB_VIEW ? nppData_._scintillaSecondHandle : nppData_._scintillaMainHandle;
 }
@@ -151,7 +161,10 @@ void ReaderController::ActivateViewDocument(const int view) const {
         static_cast<WPARAM>(view), static_cast<LPARAM>(document->documentIndex));
 }
 
-std::string ReaderController::ReadScintillaTextUtf8(const HWND scintilla) const {
+// Returns the document as UTF-8. A UTF-8 document is not copied: the view
+// points into Scintilla's own buffer and is valid only until the document
+// next changes. Other code pages are converted into `converted`.
+std::string_view ReaderController::ReadScintillaTextUtf8(const HWND scintilla, std::string& converted) const {
     if (!scintilla) return {};
     const LRESULT lengthResult = SendMessageW(scintilla, SCI_GETTEXTLENGTH, 0, 0);
     if (lengthResult <= 0) return {};
@@ -163,11 +176,10 @@ std::string ReaderController::ReadScintillaTextUtf8(const HWND scintilla) const 
         throw std::runtime_error("The document is too large for Reader Mode (128 MiB limit).");
     }
 
-    const std::size_t length = static_cast<std::size_t>(unsignedLength);
-    std::vector<char> buffer(length + 1, '\0');
-    SendMessageW(scintilla, SCI_GETTEXT, static_cast<WPARAM>(buffer.size()),
-        reinterpret_cast<LPARAM>(buffer.data()));
-    std::string bytes(buffer.data(), length);
+    const auto* const text = reinterpret_cast<const char*>(
+        SendMessageW(scintilla, SCI_GETCHARACTERPOINTER, 0, 0));
+    if (!text) return {};
+    const std::string_view bytes(text, static_cast<std::size_t>(unsignedLength));
 
     const UINT codePage = static_cast<UINT>(SendMessageW(scintilla, SCI_GETCODEPAGE, 0, 0));
     if (codePage == SC_CP_UTF8) return bytes;
@@ -182,7 +194,8 @@ std::string ReaderController::ReadScintillaTextUtf8(const HWND scintilla) const 
             wide.data(), wideLength) <= 0) {
         return bytes;
     }
-    return WideToUtf8(wide);
+    converted = WideToUtf8(wide);
+    return converted;
 }
 
 std::filesystem::path ReaderController::DocumentDirectory(const std::wstring& fullPath) const {
@@ -243,7 +256,12 @@ bool ReaderController::EnsureHost(const int view) {
         ActivateViewDocument(view);
         SendMessageW(nppData_._nppHandle, NPPM_MENUCOMMAND, 0, IDM_FILE_SAVEAS);
     };
-    callbacks.onRefreshRequested = [this, view] { RefreshView(view); };
+    callbacks.onRefreshRequested = [this, view](const bool rerender) {
+        // A re-render request means the live page could not take an update in
+        // place, so its retained copy must not satisfy the refresh.
+        if (rerender) retainedPages_[view] = {};
+        RefreshView(view);
+    };
     callbacks.onLocalNavigation = [this, view](std::string url) {
         HandleLocalNavigation(view, url);
     };
@@ -265,7 +283,7 @@ void ReaderController::ToggleReader() {
     EnsureReady();
     if (shuttingDown_) return;
 
-    const int view = ActiveView();
+    const int view = CommandView();
     const auto document = CurrentDocumentForView(view);
     if (!document) {
         ShowError(L"There is no active document in this editor view.");
@@ -319,23 +337,23 @@ void ReaderController::RefreshView(const int view) {
         return;
     }
 
-    if (TryReuseRetainedPage(view, *document)) return;
+    if (TryReuseRetainedPage(view, *document, found->second.scrollRatio)) return;
     RenderView(view, *document, found->second);
 }
 
-bool ReaderController::TryReuseRetainedPage(const int view, const ViewDocument& document) {
+bool ReaderController::TryReuseRetainedPage(const int view, const ViewDocument& document,
+    const double scrollRatio) {
     const RetainedPage& retained = retainedPages_[view];
     if (!hosts_[view]) return false;
-    if (retained.bufferId != document.key.bufferId || retained.renderSerial != renderSerial_) {
-        return false;
-    }
+    if (retained.bufferId != document.key.bufferId) return false;
 
     // The retained page was rendered from this buffer's text; verify the text
     // still matches so edits — typed while visible or made while the page was
     // hidden, including reloads — force a fresh render instead of reuse.
     bool contentMatches = false;
     try {
-        const std::string source = ReadScintillaTextUtf8(document.scintilla);
+        std::string converted;
+        const std::string_view source = ReadScintillaTextUtf8(document.scintilla, converted);
         contentMatches = source.size() == retained.contentLength &&
             std::hash<std::string_view>{}(source) == retained.contentHash;
     } catch (...) {
@@ -353,8 +371,13 @@ bool ReaderController::TryReuseRetainedPage(const int view, const ViewDocument& 
 
     displayedBuffers_[view] = document.key.bufferId;
     hosts_[view]->ReShow();
-    if (retained.presentationSerial != presentationSerial_) {
+    // Toggling on passes the editor's position; a tab switch passes the
+    // reader's own last position. Scroll first so a presentation update
+    // below keeps this position through its relayout.
+    hosts_[view]->ScrollTo(scrollRatio);
+    if (retainedPages_[view].presentationSerial != presentationSerial_) {
         hosts_[view]->ApplyPresentation(CurrentPresentation());
+        retainedPages_[view].presentationSerial = presentationSerial_;
     }
     return true;
 }
@@ -383,8 +406,9 @@ void ReaderController::RenderView(const int view, const ViewDocument& document, 
         options.lineHeight = presentation.lineHeight;
         options.initialScrollRatio = state.scrollRatio;
 
-        const std::string source = ReadScintillaTextUtf8(document.scintilla);
-        const RenderResult rendered = renderer_.Render(source, options);
+        std::string converted;
+        const std::string_view source = ReadScintillaTextUtf8(document.scintilla, converted);
+        RenderResult rendered = renderer_.Render(source, options);
         if (!rendered.success) {
             state.enabled = false;
             hosts_[view]->Hide();
@@ -398,10 +422,9 @@ void ReaderController::RenderView(const int view, const ViewDocument& document, 
         // can synchronously re-enter RefreshView, which must observe this page
         // as current rather than render the document a second time.
         retainedPages_[view] = RetainedPage{document.key.bufferId,
-            std::hash<std::string_view>{}(source), source.size(),
-            renderSerial_, presentationSerial_};
+            std::hash<std::string_view>{}(source), source.size(), presentationSerial_};
         displayedBuffers_[view] = document.key.bufferId;
-        hosts_[view]->ShowDocument(rendered.html, options.documentDirectory, presentation);
+        hosts_[view]->ShowDocument(std::move(rendered.html), options.documentDirectory, presentation);
     } catch (const std::exception& exception) {
         state.enabled = false;
         hosts_[view]->Hide();
@@ -434,9 +457,10 @@ void ReaderController::DisableView(const int view, const bool restoreEditorFocus
     }
 
     if (state) state->enabled = false;
+    // The hidden page stays retained: turning Reader Mode back on for text that
+    // has not changed re-shows it at the editor's position instead of rendering.
     if (hosts_[view]) hosts_[view]->Hide();
     displayedBuffers_[view] = 0;
-    retainedPages_[view] = {};
 
     if (restoreEditorFocus) {
         ActivateViewDocument(view);
@@ -516,14 +540,18 @@ void ReaderController::HandleExternalNavigation(const std::wstring& uri) const {
 
 void ReaderController::EraseBufferState(const std::uintptr_t bufferId) {
     if (bufferId == 0) return;
-    for (auto iterator = documentStates_.begin(); iterator != documentStates_.end();) {
-        if (iterator->first.bufferId == bufferId) iterator = documentStates_.erase(iterator);
-        else ++iterator;
-    }
-    for (auto& retained : retainedPages_) {
-        if (retained.bufferId == bufferId) retained = {};
-    }
     for (int view = MAIN_VIEW; view <= SUB_VIEW; ++view) {
+        // Closing one clone of a document still sends NPPN_FILECLOSED, after
+        // removing only that view's tab. The reader in the view that keeps
+        // the document open must survive.
+        const LRESULT position = SendMessageW(nppData_._nppHandle, NPPM_GETPOSFROMBUFFERID,
+            static_cast<WPARAM>(bufferId), view);
+        if (position != -1 && ((static_cast<std::uintptr_t>(position) >> 30) & 0x3) == static_cast<unsigned>(view)) {
+            continue;
+        }
+
+        documentStates_.erase({bufferId, view});
+        if (retainedPages_[view].bufferId == bufferId) retainedPages_[view] = {};
         if (displayedBuffers_[view] == bufferId) {
             if (hosts_[view]) hosts_[view]->Hide();
             displayedBuffers_[view] = 0;
@@ -533,9 +561,13 @@ void ReaderController::EraseBufferState(const std::uintptr_t bufferId) {
 
 void ReaderController::ExportCurrentPdf() {
     EnsureReady();
-    const int view = ActiveView();
+    const int view = CommandView();
     if (!hosts_[view] || !hosts_[view]->IsVisible() || !hosts_[view]->IsReady()) {
         ShowError(L"Turn on Reader Mode for the active document before exporting it to PDF.");
+        return;
+    }
+    if (!hosts_[view]->HasReadyPage()) {
+        ShowError(L"The reader is still loading this document. Try exporting again in a moment.");
         return;
     }
 
@@ -665,6 +697,10 @@ void ReaderController::ApplyPresentationToVisibleViews() {
     for (int view = MAIN_VIEW; view <= SUB_VIEW; ++view) {
         if (hosts_[view] && hosts_[view]->IsVisible() && displayedBuffers_[view] != 0) {
             hosts_[view]->ApplyPresentation(presentation);
+            // The page now matches; re-showing it later needs no second pass.
+            if (retainedPages_[view].bufferId == displayedBuffers_[view]) {
+                retainedPages_[view].presentationSerial = presentationSerial_;
+            }
         }
     }
 }
@@ -679,7 +715,7 @@ void ReaderController::ApplyPresentationChange() {
 void ReaderController::ApplySettingsChange() {
     // Remote-image policy is baked into the rendered HTML, so retained pages
     // must not be reused after this change.
-    ++renderSerial_;
+    retainedPages_.fill(RetainedPage{});
     settingsStore_.Save();
     RefreshAllViews();
     UpdateMenuChecks();
@@ -830,11 +866,16 @@ void ReaderController::OnNotification(const SCNotification* const notification) 
     case NPPN_BUFFERACTIVATED:
     case NPPN_LANGCHANGED:
         EnsureReady();
-        // Title, file path, and language feed the rendered page, so saved or
-        // renamed buffers must not fall back to their retained page. Reloaded
-        // text also lands here (via NPPN_FILESAVED) because reload itself does
-        // not emit a per-buffer modification stream.
-        if (code != NPPN_BUFFERACTIVATED) ++renderSerial_;
+        // Title and file path feed the rendered page, so a saved or renamed
+        // buffer must not fall back to its retained page. Only that buffer's
+        // page is dropped: Save All would otherwise re-render every visible
+        // reader once per saved file. Reloads need nothing here; they end in
+        // a buffer activation, and the content check catches the new text.
+        if (code != NPPN_BUFFERACTIVATED) {
+            for (auto& retained : retainedPages_) {
+                if (retained.bufferId == notification->nmhdr.idFrom) retained = {};
+            }
+        }
         RefreshAllViews();
         break;
     case NPPN_DARKMODECHANGED:
@@ -856,6 +897,10 @@ void ReaderController::OnNotification(const SCNotification* const notification) 
                 static_cast<int>(SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) == 0) {
             break;
         }
+        // Every keystroke in every tab lands here: skip the document lookup
+        // unless a reader is actually showing.
+        const auto showing = [this](const int view) { return hosts_[view] && hosts_[view]->IsVisible(); };
+        if (!showing(MAIN_VIEW) && !showing(SUB_VIEW)) break;
         int modifiedView = -1;
         if (notification->nmhdr.hwndFrom == nppData_._scintillaMainHandle) modifiedView = MAIN_VIEW;
         else if (notification->nmhdr.hwndFrom == nppData_._scintillaSecondHandle) modifiedView = SUB_VIEW;

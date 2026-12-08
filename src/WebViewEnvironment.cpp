@@ -64,6 +64,15 @@ void WebViewEnvironment::Initialize(const std::filesystem::path& userDataFolder,
     }
 }
 
+void WebViewEnvironment::Discard(ICoreWebView2Environment* const environment) {
+    // Both reader views report the same exit; the first one may already have
+    // started a replacement, which must not be thrown away.
+    if (state_ != State::Ready || !environment || environment_.Get() != environment) return;
+    environment_.Reset();
+    result_ = E_PENDING;
+    state_ = State::NotStarted;
+}
+
 void WebViewEnvironment::Shutdown() {
     result_ = E_ABORT;
     state_ = State::Stopped;

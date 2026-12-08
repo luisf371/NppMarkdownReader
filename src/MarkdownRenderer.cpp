@@ -37,61 +37,65 @@ bool IsAllowedDataImage(const std::string_view value) {
 
 std::string RewriteUrl(const std::string_view original, const bool image, const RenderOptions& options) {
     const std::string decoded = TrimAscii(DecodeUrlEntities(original));
-    const std::string lower = AsciiLower(decoded);
-    if (decoded.empty()) return image ? "https://reader.local/blocked-image.svg" : "#";
+    if (decoded.empty()) return image ? "https://reader.localhost/blocked-image.svg" : "#";
 
     if (!image && decoded.front() == '#') return decoded;
 
-    const bool http = StartsWithInsensitive(lower, "http://");
-    const bool https = StartsWithInsensitive(lower, "https://");
+    const bool http = StartsWithInsensitive(decoded, "http://");
+    const bool https = StartsWithInsensitive(decoded, "https://");
     if (http || https) {
-        if (image && !options.allowRemoteImages) return "https://reader.local/blocked-image.svg";
+        if (image && !options.allowRemoteImages) return "https://reader.localhost/blocked-image.svg";
         return decoded;
     }
 
-    if (!image && (StartsWithInsensitive(lower, "mailto:") || StartsWithInsensitive(lower, "tel:"))) {
+    if (!image && (StartsWithInsensitive(decoded, "mailto:") || StartsWithInsensitive(decoded, "tel:"))) {
         return decoded;
     }
 
     if (image && IsAllowedDataImage(decoded)) return decoded;
 
     // Any explicit or obfuscated scheme that reached this point is blocked.
-    const std::size_t colon = lower.find(':');
-    const std::size_t firstSeparator = lower.find_first_of("/?#");
+    const std::size_t colon = decoded.find(':');
+    const std::size_t firstSeparator = decoded.find_first_of("/?#");
     if (colon != std::string::npos && (firstSeparator == std::string::npos || colon < firstSeparator)) {
-        return image ? "https://reader.local/blocked-image.svg" : "#blocked-link";
+        return image ? "https://reader.localhost/blocked-image.svg" : "#blocked-link";
     }
 
     if (options.documentDirectory.empty()) {
-        return image ? "https://reader.local/blocked-image.svg" : "#unavailable-local-link";
+        return image ? "https://reader.localhost/blocked-image.svg" : "#unavailable-local-link";
     }
 
     const auto normalized = NormalizeSafeRelativeUrlPath(decoded);
-    if (!normalized) return image ? "https://reader.local/blocked-image.svg" : "#unavailable-local-link";
-    return "https://document.local/" + UrlEncodePath(*normalized);
-}
-
-void RewriteAttribute(std::string& html, const std::string_view attribute, const bool image,
-    const RenderOptions& options) {
-    const std::string marker = std::string(attribute) + "=\"";
-    std::size_t position = 0;
-    while ((position = html.find(marker, position)) != std::string::npos) {
-        const std::size_t valueBegin = position + marker.size();
-        const std::size_t valueEnd = html.find('"', valueBegin);
-        if (valueEnd == std::string::npos) break;
-        const std::string original = html.substr(valueBegin, valueEnd - valueBegin);
-        const std::string rewritten = AttributeEscape(RewriteUrl(original, image, options));
-        html.replace(valueBegin, valueEnd - valueBegin, rewritten);
-        position = valueBegin + rewritten.size() + 1;
-    }
+    if (!normalized) return image ? "https://reader.localhost/blocked-image.svg" : "#unavailable-local-link";
+    return "https://document.localhost/" + UrlEncodePath(*normalized);
 }
 
 } // namespace
 
-std::string MarkdownRenderer::RewriteGeneratedUrls(std::string html, const RenderOptions& options) {
-    RewriteAttribute(html, "href", false, options);
-    RewriteAttribute(html, "src", true, options);
-    return html;
+std::string MarkdownRenderer::RewriteGeneratedUrls(const std::string_view html, const RenderOptions& options) {
+    // One pass that copies into a new string: replacing in place shifts the
+    // rest of the page on every link, which is quadratic for long documents.
+    // MD4C escapes '"' in text and attribute values, so every `="` it emits
+    // opens a real attribute value.
+    std::string output;
+    output.reserve(html.size() + html.size() / 8);
+    std::size_t copied = 0;
+    std::size_t position = 0;
+    while ((position = html.find("=\"", position)) != std::string_view::npos) {
+        const std::size_t valueBegin = position + 2;
+        const std::size_t valueEnd = html.find('"', valueBegin);
+        if (valueEnd == std::string_view::npos) break;
+        const std::string_view name = html.substr(0, position);
+        const bool image = name.ends_with(" src");
+        if (image || name.ends_with(" href")) {
+            output.append(html, copied, valueBegin - copied);
+            output += AttributeEscape(RewriteUrl(html.substr(valueBegin, valueEnd - valueBegin), image, options));
+            copied = valueEnd;
+        }
+        position = valueEnd + 1;
+    }
+    output.append(html, copied);
+    return output;
 }
 
 RenderResult MarkdownRenderer::Render(const std::string_view markdown, const RenderOptions& options) const {
@@ -127,7 +131,8 @@ RenderResult MarkdownRenderer::Render(const std::string_view markdown, const Ren
         return result;
     }
 
-    fragment = RewriteGeneratedUrls(std::move(fragment), options);
+    const std::string body = RewriteGeneratedUrls(fragment, options);
+    fragment = {}; // free it before the page copy below
 
     const std::string title = HtmlEscape(WideToUtf8(options.title.empty() ? L"Markdown Reader" : options.title));
     const double scroll = std::clamp(std::isfinite(options.initialScrollRatio) ? options.initialScrollRatio : 0.0, 0.0, 1.0);
@@ -146,17 +151,19 @@ RenderResult MarkdownRenderer::Render(const std::string_view markdown, const Ren
         << "<meta charset=\"utf-8\">\n"
         << "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
         << "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
-        << "style-src https://reader.local 'nonce-nppmr-style'; script-src https://reader.local; "
-        << "img-src https://reader.local https://document.local data:"
+        << "style-src https://reader.localhost 'nonce-nppmr-style'; script-src https://reader.localhost; "
+        << "img-src https://reader.localhost https://document.localhost data:"
         << (options.allowRemoteImages ? " https: http:" : "")
         << "; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; "
         << "font-src 'none'; base-uri 'none'; form-action 'none'\">\n"
         << "<title>" << title << "</title>\n"
-        << "<link rel=\"stylesheet\" href=\"https://reader.local/reader.css\">\n"
+        // An empty icon stops the browser's automatic /favicon.ico request.
+        << "<link rel=\"icon\" href=\"data:,\">\n"
+        << "<link rel=\"stylesheet\" href=\"https://reader.localhost/reader.css\">\n"
         << "<style nonce=\"nppmr-style\">:root{--font-size:" << fontSize << "px;--line-height:"
         << std::fixed << std::setprecision(2) << lineHeight << ";--content-width:"
         << contentWidth << "px}</style>\n"
-        << "<script defer src=\"https://reader.local/reader.js\"></script>\n"
+        << "<script defer src=\"https://reader.localhost/reader.js\"></script>\n"
         << "</head>\n"
         << "<body data-scroll=\"" << std::fixed << std::setprecision(6) << scroll << "\">\n"
         << "<div id=\"reading-progress\" aria-hidden=\"true\"></div>\n";
@@ -165,13 +172,17 @@ RenderResult MarkdownRenderer::Render(const std::string_view markdown, const Ren
          << "><div class=\"reader-title\">" << title
          << "</div><div class=\"reader-hint\"><kbd>Esc</kbd> edit source</div></header>\n";
     page << "<div class=\"reader-layout\">\n"
-        << "<main id=\"reader-content\" class=\"markdown-body\">\n"
-        << fragment
-        << "\n</main><nav id=\"reader-toc\" aria-label=\"Table of contents\"></nav>\n"
-        << "</div></body></html>";
+        << "<main id=\"reader-content\" class=\"markdown-body\">\n";
 
+    // The body can be megabytes; append it once instead of streaming it in
+    // and copying the whole page back out of the stream.
+    constexpr std::string_view tail = "\n</main><nav id=\"reader-toc\" aria-label=\"Table of contents\"></nav>\n"
+        "</div></body></html>";
+    result.html = std::move(page).str();
+    result.html.reserve(result.html.size() + body.size() + tail.size());
+    result.html += body;
+    result.html += tail;
     result.success = true;
-    result.html = page.str();
     return result;
 }
 

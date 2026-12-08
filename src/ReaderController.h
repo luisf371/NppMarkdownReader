@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace nppmr {
@@ -93,11 +94,12 @@ private:
 
     // Identifies the page a host still holds after being hidden, so switching
     // back to the same buffer can re-show it without a fresh render/navigation.
+    // Cleared when anything outside the buffer text changes what a render
+    // would produce (save, rename, remote-image policy).
     struct RetainedPage {
         std::uintptr_t bufferId = 0;
         std::size_t contentHash = 0;
         std::size_t contentLength = 0;
-        unsigned long long renderSerial = 0;
         unsigned long long presentationSerial = 0;
     };
 
@@ -111,6 +113,7 @@ private:
     void ReleaseToolbarResources();
 
     int ActiveView() const;
+    int CommandView() const;
     HWND ScintillaForView(int view) const;
     std::optional<ViewDocument> CurrentDocumentForView(int view) const;
     std::optional<DocumentKey> CurrentKeyForView(int view) const;
@@ -119,13 +122,13 @@ private:
     bool EnsureHost(int view);
     void RefreshAllViews();
     void RefreshView(int view);
-    bool TryReuseRetainedPage(int view, const ViewDocument& document);
+    bool TryReuseRetainedPage(int view, const ViewDocument& document, double scrollRatio);
     void RenderView(int view, const ViewDocument& document, DocumentState& state);
     void ScheduleRefreshForBuffer(std::uintptr_t bufferId);
     void DisableView(int view, bool restoreEditorFocus = true);
     void EraseBufferState(std::uintptr_t bufferId);
 
-    std::string ReadScintillaTextUtf8(HWND scintilla) const;
+    std::string_view ReadScintillaTextUtf8(HWND scintilla, std::string& converted) const;
     std::filesystem::path DocumentDirectory(const std::wstring& fullPath) const;
     bool UseDarkTheme() const;
 
@@ -165,9 +168,7 @@ private:
     std::array<RetainedPage, 2> retainedPages_{};
     std::unordered_map<DocumentKey, DocumentState, DocumentKeyHash> documentStates_;
 
-    // Bumped when anything outside the buffer text changes what a render would
-    // produce (title/path/policy), or when presentation values change in place.
-    unsigned long long renderSerial_ = 0;
+    // Bumped when presentation values change in place.
     unsigned long long presentationSerial_ = 0;
 
     HBITMAP toolbarBitmap_ = nullptr;
