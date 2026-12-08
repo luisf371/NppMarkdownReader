@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nppmr {
 
@@ -18,7 +19,8 @@ struct WebViewCallbacks {
     std::function<void()> onExit;
     std::function<void()> onSave;
     std::function<void()> onSaveAs;
-    std::function<void()> onRefreshRequested;
+    // rerender: the live page could not be updated in place and must be replaced.
+    std::function<void(bool rerender)> onRefreshRequested;
     std::function<void(std::string)> onLocalNavigation;
     std::function<void(std::wstring)> onExternalNavigation;
 };
@@ -47,12 +49,14 @@ public:
     bool IsReady() const noexcept { return webView_ != nullptr; }
     bool IsVisible() const noexcept { return visible_; }
     bool HasReadyPage() const noexcept { return webView_ != nullptr && pageReady_; }
+    bool HasFocus() const;
     int ViewIndex() const noexcept { return viewIndex_; }
 
     void ShowDocument(std::string html, std::filesystem::path documentDirectory,
         ReaderPresentation presentation);
     void ApplyPresentation(const ReaderPresentation& presentation);
     void ReShow();
+    void ScrollTo(double ratio);
     void Hide();
     void Focus();
     void ScheduleRefresh(unsigned delayMilliseconds = 220);
@@ -67,6 +71,7 @@ private:
 
     static constexpr UINT_PTR kSyncTimer = 1;
     static constexpr UINT_PTR kRefreshTimer = 2;
+    static constexpr UINT kDeferredMessage = WM_APP + 1;
     static constexpr wchar_t kWindowClassName[] = L"NppMarkdownReader.WebViewHost";
 
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -79,6 +84,7 @@ private:
     HRESULT HandleNavigationCompleted(ICoreWebView2NavigationCompletedEventArgs* args);
     void NavigateCurrentDocument();
     void ApplyPendingPresentation();
+    void ApplyBackground();
     void RequestPresentationFallback(unsigned long long presentationRevision);
     void ExecutePresentation(const ReaderPresentation& presentation,
         unsigned long long presentationRevision);
@@ -91,10 +97,16 @@ private:
     HRESULT HandleNewWindowRequested(ICoreWebView2NewWindowRequestedEventArgs* args);
     HRESULT HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args);
     HRESULT HandleAccelerator(ICoreWebView2AcceleratorKeyPressedEventArgs* args);
+    HRESULT HandleProcessFailed(ICoreWebView2ProcessFailedEventArgs* args);
+    void RecreateWebView();
     bool DispatchShortcut(UINT virtualKey);
+    void OpenLinkLater(const std::wstring& uri);
+    void Defer(std::function<void()> action);
     HRESULT HandleLocalImageRequest(ICoreWebView2WebResourceRequestedEventArgs* args,
         std::wstring_view uri);
     HRESULT Respond(ICoreWebView2WebResourceRequestedEventArgs* args, std::string_view content,
+        const wchar_t* contentType, int status = 200, const wchar_t* reason = L"OK");
+    HRESULT Respond(ICoreWebView2WebResourceRequestedEventArgs* args, IStream* content,
         const wchar_t* contentType, int status = 200, const wchar_t* reason = L"OK");
 
     HINSTANCE instance_ = nullptr;
@@ -114,13 +126,15 @@ private:
     UINT64 activeNavigationId_ = 0;
     unsigned long long revision_ = 0;
     unsigned long long presentationRevision_ = 0;
-    unsigned long long navigationStartPresentationRevision_ = 0;
+    // presentationRevision_ value that currentHtml_ was rendered with.
+    unsigned long long htmlPresentationRevision_ = 0;
     unsigned long long fallbackRevision_ = 0;
     bool scrollReportsAccepted_ = false;
     std::wstring statusText_ = L"Starting Markdown Reader…";
     std::string currentHtml_;
     std::filesystem::path documentDirectory_;
     ReaderPresentation pendingPresentation_{};
+    std::vector<std::function<void()>> deferred_;
 
     Microsoft::WRL::ComPtr<ICoreWebView2Environment> environment_;
     Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller_;
@@ -132,6 +146,7 @@ private:
     EventRegistrationToken newWindowToken_{};
     EventRegistrationToken messageToken_{};
     EventRegistrationToken acceleratorToken_{};
+    EventRegistrationToken processFailedToken_{};
 };
 
 } // namespace nppmr

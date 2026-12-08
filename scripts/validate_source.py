@@ -68,7 +68,7 @@ require("NPPN_GLOBALMODIFIED" in api, "Replace All notification constant is miss
 require("NPPN_TOOLBARICONSETCHANGED" in api, "Toolbar icon-set notification constant is missing")
 
 renderer = text("src/MarkdownRenderer.cpp")
-for marker in ("MD_FLAG_NOHTML", "Content-Security-Policy", "https://document.local/", "#blocked-link"):
+for marker in ("MD_FLAG_NOHTML", "Content-Security-Policy", "https://document.localhost/", "#blocked-link"):
     require(marker in renderer, f"Renderer security marker missing: {marker}")
 require("MD_FLAG_HIGHLIGHT |" not in renderer, "Optional MD4C flags are used without feature tests")
 

@@ -104,7 +104,6 @@ inline constexpr unsigned long SC_MOD_DELETETEXT = 0x2;
 inline constexpr UINT SCI_GETCURRENTPOS = 2008;
 inline constexpr UINT SCI_GOTOPOS = 2025;
 inline constexpr UINT SCI_GETCODEPAGE = 2137;
-inline constexpr UINT SCI_GETTEXT = 2182;
 inline constexpr UINT SCI_GETTEXTLENGTH = 2183;
 inline constexpr UINT SCI_GETFIRSTVISIBLELINE = 2152;
 inline constexpr UINT SCI_GETLINECOUNT = 2154;
@@ -112,6 +111,7 @@ inline constexpr UINT SCI_LINEFROMPOSITION = 2166;
 inline constexpr UINT SCI_POSITIONFROMLINE = 2167;
 inline constexpr UINT SCI_LINESONSCREEN = 2370;
 inline constexpr UINT SCI_GRABFOCUS = 2400;
+inline constexpr UINT SCI_GETCHARACTERPOINTER = 2520;
 inline constexpr UINT SCI_SETFIRSTVISIBLELINE = 2613;
 inline constexpr int SC_CP_UTF8 = 65001;
 

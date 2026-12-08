@@ -1,4 +1,5 @@
 #include "MarkdownRenderer.h"
+#include "Utilities.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -72,9 +73,9 @@ int main() {
     options.showToc = true;
     Require(rendered.html.find("<h1>") != std::string::npos, "heading output missing");
     Require(rendered.html.find("<table>") != std::string::npos, "table output missing");
-    Require(rendered.html.find("https://document.local/images/picture%20one.png") != std::string::npos,
+    Require(rendered.html.find("https://document.localhost/images/picture%20one.png") != std::string::npos,
         "relative image was not rewritten");
-    Require(rendered.html.find("https://reader.local/blocked-image.svg") != std::string::npos,
+    Require(rendered.html.find("https://reader.localhost/blocked-image.svg") != std::string::npos,
         "remote image was not blocked");
     Require(rendered.html.find("href=\"#blocked-link\"") != std::string::npos,
         "javascript link was not blocked");
@@ -91,7 +92,7 @@ int main() {
     const std::string traversal = nppmr::MarkdownRenderer::RewriteGeneratedUrls(
         "<img src=\"%2e%2e/secret.png\"><a href=\"../secret.md\">x</a>"
         "<img src=\"%252e%252e/secret.png\">", options);
-    Require(traversal.find("document.local") == std::string::npos,
+    Require(traversal.find("document.localhost") == std::string::npos,
         "path traversal was accepted");
 
     const std::string plusName = nppmr::MarkdownRenderer::RewriteGeneratedUrls(
@@ -115,14 +116,49 @@ int main() {
 
     const std::string driveAndAds = nppmr::MarkdownRenderer::RewriteGeneratedUrls(
         "<img src=\"C:%5cWindows%5csecret.png\"><img src=\"image.png:stream\">", options);
-    Require(driveAndAds.find("document.local") == std::string::npos,
+    Require(driveAndAds.find("document.localhost") == std::string::npos,
         "absolute path or alternate data stream was accepted");
 
     const std::string devices = nppmr::MarkdownRenderer::RewriteGeneratedUrls(
         "<img src=\"NUL.png\"><img src=\"images/COM1.txt\">"
         "<img src=\"images/secret.png.%20\">", options);
-    Require(devices.find("document.local") == std::string::npos,
+    Require(devices.find("document.localhost") == std::string::npos,
         "Windows device name or trailing-dot/space path was accepted");
+
+    // URLs are decoded exactly once: a literal "%20" or "&amp;" in a file name
+    // must survive, while once-decoded dot segments stay rejected.
+    const std::string literalNames = nppmr::MarkdownRenderer::RewriteGeneratedUrls(
+        "<img src=\"images/report%2520final.png\"><img src=\"a&amp;amp;b.png\">", options);
+    Require(literalNames.find("https://document.localhost/images/report%2520final.png") != std::string::npos &&
+            literalNames.find("https://document.localhost/a%26amp%3Bb.png") != std::string::npos,
+        "file names with literal escapes were decoded twice");
+    const std::string encodedTraversal = nppmr::MarkdownRenderer::RewriteGeneratedUrls(
+        "<img src=\"a/%2e%2e/%2e%2e/secret.png\"><img src=\"dir%255c..%255cx.png\">"
+        "<img src=\"x.png%253Astream\">", options);
+    Require(encodedTraversal.find("document.localhost") == std::string::npos,
+        "encoded dot segment or separator was accepted");
+    const auto resolved = nppmr::ResolveSafeRelativePath(LR"(C:\Docs)", "images/report%2520final.png");
+    Require(resolved && resolved->filename() == L"report%20final.png",
+        "request path did not resolve to the literally named file");
+
+    const std::string mixed = nppmr::MarkdownRenderer::RewriteGeneratedUrls(
+        "<a title=\"t\" href=\"notes.md\">x</a><img src=\"a.png\" alt=\"src=&quot;b.png&quot;\">"
+        "<a href=\"javascript:x\">y</a>", options);
+    Require(mixed.find("href=\"https://document.localhost/notes.md\"") != std::string::npos &&
+            mixed.find("src=\"https://document.localhost/a.png\"") != std::string::npos &&
+            mixed.find("href=\"#blocked-link\"") != std::string::npos &&
+            mixed.find("title=\"t\"") != std::string::npos &&
+            mixed.find("alt=\"src=&quot;b.png&quot;\"") != std::string::npos,
+        "mixed attributes were not rewritten exactly once each");
+
+    std::string manyLinks;
+    for (int i = 0; i < 20000; ++i) manyLinks += "[l](page" + std::to_string(i) + ".md) ![i](i" + std::to_string(i) + ".png)\n";
+    const auto manyRendered = renderer.Render(manyLinks, options);
+    Require(manyRendered.success &&
+            manyRendered.html.find("https://document.localhost/page0.md") != std::string::npos &&
+            manyRendered.html.find("https://document.localhost/page19999.md") != std::string::npos &&
+            manyRendered.html.find("https://document.localhost/i19999.png") != std::string::npos,
+        "long document links were not all rewritten");
 
     std::cout << "All renderer tests passed.\n";
     return 0;

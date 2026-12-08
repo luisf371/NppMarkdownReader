@@ -174,35 +174,20 @@ std::optional<std::string> NormalizeSafeRelativeUrlPath(const std::string_view v
 
     // Remove an actual URL query or fragment before percent decoding. This
     // keeps encoded filename characters such as %23 (a literal '#') valid.
-    std::string encoded = DecodeUrlEntities(value);
-    const std::size_t cut = encoded.find_first_of("?#");
-    if (cut != std::string::npos) encoded.resize(cut);
+    // Callers pass a URL whose HTML entities are already decoded.
+    const std::string_view encoded = value.substr(0, value.find_first_of("?#"));
     if (encoded.empty()) return std::nullopt;
 
-    std::string decoded = encoded;
-    for (int pass = 0; pass < 4; ++pass) {
-        const std::string next = PercentDecode(decoded);
-        if (next == decoded) break;
-        decoded = next;
-    }
+    // Decode exactly once, as URL paths are defined. Decoding again (CWE-174)
+    // would turn a file literally named "a%2541.png" into "aA.png". Every
+    // check below runs on this decoded form, and the result is re-encoded as
+    // a whole, so nothing downstream decodes it a second time.
+    std::string decoded = PercentDecode(encoded);
 
     std::replace(decoded.begin(), decoded.end(), '\\', '/');
     if (decoded.empty() || decoded.front() == '/' || decoded.front() == '\0') return std::nullopt;
     if (decoded.size() >= 2 && std::isalpha(static_cast<unsigned char>(decoded[0])) && decoded[1] == ':') {
         return std::nullopt;
-    }
-
-    // Decode passes are bounded. Reject any remaining percent-encoded path
-    // syntax instead of allowing the browser or filesystem to decode it later.
-    for (std::size_t i = 0; i + 2 < decoded.size(); ++i) {
-        if (decoded[i] != '%') continue;
-        const auto isHex = [](const unsigned char ch) {
-            return std::isxdigit(ch) != 0;
-        };
-        if (isHex(static_cast<unsigned char>(decoded[i + 1])) &&
-            isHex(static_cast<unsigned char>(decoded[i + 2]))) {
-            return std::nullopt;
-        }
     }
 
     std::string normalized;
@@ -213,6 +198,14 @@ std::optional<std::string> NormalizeSafeRelativeUrlPath(const std::string_view v
         const std::size_t length = slash == std::string::npos ? decoded.size() - begin : slash - begin;
         const std::string_view segment(decoded.data() + begin, length);
         if (segment == ".." || segment.find('\0') != std::string_view::npos) return std::nullopt;
+        // Defense in depth: a literal name such as "%2e%2e" is harmless here,
+        // but refuse one that a stray second decode would turn into a dot
+        // segment, a separator, or a drive or stream colon.
+        const std::string redecoded = PercentDecode(segment);
+        if (redecoded == "." || redecoded == ".." ||
+            redecoded.find_first_of(std::string_view("/\\:\0", 4)) != std::string::npos) {
+            return std::nullopt;
+        }
 
         for (const unsigned char ch : segment) {
             if (ch < 0x20 || ch == 0x7F) return std::nullopt;
@@ -244,10 +237,6 @@ std::optional<std::string> NormalizeSafeRelativeUrlPath(const std::string_view v
 
     if (normalized.empty()) return std::nullopt;
     return normalized;
-}
-
-bool IsSafeRelativeUrlPath(const std::string_view value) {
-    return NormalizeSafeRelativeUrlPath(value).has_value();
 }
 
 std::optional<std::filesystem::path> ResolveSafeRelativePath(

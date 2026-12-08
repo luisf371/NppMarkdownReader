@@ -14,7 +14,6 @@
 #include <cwchar>
 #include <cwctype>
 #include <iomanip>
-#include <fstream>
 #include <limits>
 #include <locale>
 #include <memory>
@@ -60,6 +59,11 @@ const wchar_t* ImageContentType(std::filesystem::path path) {
     if (extension == L".ico") return L"image/x-icon";
     if (extension == L".avif") return L"image/avif";
     return nullptr;
+}
+
+// The page background, --page in reader.css.
+COLORREF PageColor(const bool dark) {
+    return dark ? RGB(0x11, 0x14, 0x19) : RGB(0xf5, 0xf7, 0xfb);
 }
 
 } // namespace
@@ -137,10 +141,16 @@ LRESULT WebViewHost::HandleMessage(const UINT message, const WPARAM wParam, cons
         }
         if (wParam == kRefreshTimer) {
             KillTimer(hostWindow_, kRefreshTimer);
-            if (callbacks_.onRefreshRequested) callbacks_.onRefreshRequested();
+            if (callbacks_.onRefreshRequested) callbacks_.onRefreshRequested(false);
             return 0;
         }
         break;
+    case kDeferredMessage: {
+        auto actions = std::move(deferred_);
+        deferred_.clear();
+        for (auto& action : actions) action();
+        return 0;
+    }
     case WM_PAINT:
         PaintPlaceholder();
         return 0;
@@ -158,12 +168,16 @@ LRESULT WebViewHost::HandleMessage(const UINT message, const WPARAM wParam, cons
 void WebViewHost::ShowDocument(std::string html, std::filesystem::path documentDirectory,
     ReaderPresentation presentation) {
     if (!hostWindow_) return;
-    const bool shouldTakeFocus = !visible_;
+    // Take the keyboard when the reader appears, and also when Notepad++ has
+    // just handed it to the editor this reader covers (switching tabs does).
+    const bool shouldTakeFocus = !visible_ || GetFocus() == targetScintilla_;
+    const bool themeChanged = presentation.darkTheme != pendingPresentation_.darkTheme;
     currentHtml_ = std::move(html);
     documentDirectory_ = std::move(documentDirectory);
     pendingPresentation_ = presentation;
+    if (themeChanged) ApplyBackground();
     ++revision_;
-    ++presentationRevision_;
+    htmlPresentationRevision_ = ++presentationRevision_;
     pageReady_ = false;
     visible_ = true;
     statusText_ = L"Starting Markdown Reader…";
@@ -177,9 +191,21 @@ void WebViewHost::ShowDocument(std::string html, std::filesystem::path documentD
 
 void WebViewHost::ApplyPresentation(const ReaderPresentation& presentation) {
     if (!hostWindow_) return;
+    const bool themeChanged = presentation.darkTheme != pendingPresentation_.darkTheme;
     pendingPresentation_ = presentation;
+    if (themeChanged) ApplyBackground();
     ++presentationRevision_;
     if (pageReady_) ApplyPendingPresentation();
+}
+
+void WebViewHost::ApplyBackground() {
+    // Without this, the placeholder and the browser's default white show
+    // before the page paints, which flashes in the dark theme.
+    if (hostWindow_) InvalidateRect(hostWindow_, nullptr, FALSE);
+    ComPtr<ICoreWebView2Controller2> controller2;
+    if (!controller_ || FAILED(controller_.As(&controller2))) return;
+    const COLORREF color = PageColor(pendingPresentation_.darkTheme);
+    controller2->put_DefaultBackgroundColor({255, GetRValue(color), GetGValue(color), GetBValue(color)});
 }
 
 void WebViewHost::ReShow() {
@@ -194,6 +220,18 @@ void WebViewHost::ReShow() {
     Focus();
 }
 
+void WebViewHost::ScrollTo(const double ratio) {
+    if (!webView_ || !pageReady_) return;
+    std::wostringstream script;
+    script.imbue(std::locale::classic());
+    // "instant" bypasses the page's smooth scrolling, as reader.js does.
+    script << L"(() => { const max = Math.max(0, document.documentElement.scrollHeight - innerHeight); "
+           << L"scrollTo({top: " << std::fixed << std::setprecision(6)
+           << std::clamp(std::isfinite(ratio) ? ratio : 0.0, 0.0, 1.0)
+           << L" * max, behavior: \"instant\"}); })()";
+    webView_->ExecuteScript(script.str().c_str(), nullptr);
+}
+
 void WebViewHost::Hide() {
     visible_ = false;
     if (hostWindow_) {
@@ -202,6 +240,12 @@ void WebViewHost::Hide() {
         ShowWindow(hostWindow_, SW_HIDE);
     }
     if (controller_) controller_->put_IsVisible(FALSE);
+}
+
+bool WebViewHost::HasFocus() const {
+    // The browser's own windows are children of the overlay.
+    const HWND focus = GetFocus();
+    return hostWindow_ && focus && (focus == hostWindow_ || IsChild(hostWindow_, focus));
 }
 
 void WebViewHost::Focus() {
@@ -257,8 +301,13 @@ void WebViewHost::CompleteControllerCreation(const HRESULT result, ICoreWebView2
         return;
     }
     ConfigureWebView();
+    ApplyBackground();
     SyncToTarget();
     if (visible_ && !currentHtml_.empty()) NavigateCurrentDocument();
+    // A Focus() made before the browser existed could not move into it, and
+    // Notepad++ left the keyboard on the covered editor.
+    const HWND focus = GetFocus();
+    if (visible_ && (focus == targetScintilla_ || focus == hostWindow_)) Focus();
 }
 
 void WebViewHost::ConfigureWebView() {
@@ -269,11 +318,19 @@ void WebViewHost::ConfigureWebView() {
         settings->put_AreDefaultScriptDialogsEnabled(FALSE);
         settings->put_AreDefaultContextMenusEnabled(TRUE);
         settings->put_IsZoomControlEnabled(FALSE);
+        // The reader only loads its own pages; links leave for the default
+        // browser, which keeps its own SmartScreen. Reputation checks on every
+        // live refresh can fall behind and stall navigations (WebView2Feedback #3398).
+        ComPtr<ICoreWebView2Settings8> settings8;
+        if (SUCCEEDED(settings.As(&settings8))) settings8->put_IsReputationCheckingRequired(FALSE);
     }
 
     const std::weak_ptr<LifetimeState> lifetime = lifetime_;
-    webView_->AddWebResourceRequestedFilter(L"https://reader.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-    webView_->AddWebResourceRequestedFilter(L"https://document.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    // Both hosts are synthetic and fully served here. *.localhost names are
+    // answered without a network lookup (RFC 6761); *.local names made Windows
+    // spend about a second failing one before the page could load its styles.
+    webView_->AddWebResourceRequestedFilter(L"https://reader.localhost/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    webView_->AddWebResourceRequestedFilter(L"https://document.localhost/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     webView_->add_WebResourceRequested(
         Callback<ICoreWebView2WebResourceRequestedEventHandler>(
             [lifetime](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
@@ -310,6 +367,13 @@ void WebViewHost::ConfigureWebView() {
                 return state && state->owner ? state->owner->HandleWebMessage(args) : S_OK;
             }).Get(), &messageToken_);
 
+    webView_->add_ProcessFailed(
+        Callback<ICoreWebView2ProcessFailedEventHandler>(
+            [lifetime](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                const auto state = lifetime.lock();
+                return state && state->owner ? state->owner->HandleProcessFailed(args) : S_OK;
+            }).Get(), &processFailedToken_);
+
     controller_->add_AcceleratorKeyPressed(
         Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
             [lifetime](ICoreWebView2Controller*, ICoreWebView2AcceleratorKeyPressedEventArgs* args) -> HRESULT {
@@ -332,9 +396,11 @@ HRESULT WebViewHost::HandleNavigationCompleted(
 
     pageReady_ = succeeded != FALSE;
     if (pageReady_) {
-        // Fresh HTML already embeds the presentation values it was rendered
-        // with; only re-apply in place when a setting changed mid-navigation.
-        if (presentationRevision_ != navigationStartPresentationRevision_) {
+        // The HTML embeds the presentation it was rendered with. Re-apply in
+        // place whenever a setting changed since: during this navigation, or
+        // earlier when this load is a reload of the same HTML (F5, or a
+        // browser restart after a crash).
+        if (presentationRevision_ != htmlPresentationRevision_) {
             ApplyPendingPresentation();
         }
     } else if (visible_) {
@@ -356,7 +422,9 @@ void WebViewHost::RequestPresentationFallback(
         return;
     }
     fallbackRevision_ = presentationRevision;
-    if (callbacks_.onRefreshRequested) callbacks_.onRefreshRequested();
+    // Often reached from a WebView2 completion handler; a re-render can show
+    // an error box.
+    if (callbacks_.onRefreshRequested) Defer([this] { callbacks_.onRefreshRequested(true); });
 }
 
 void WebViewHost::ExecutePresentation(const ReaderPresentation& presentation,
@@ -369,7 +437,7 @@ void WebViewHost::ExecutePresentation(const ReaderPresentation& presentation,
         return;
     }
     const std::wstring source = TakeCoTaskString(rawSource);
-    if (StripQueryAndFragment(source) != L"https://reader.local/document") {
+    if (StripQueryAndFragment(source) != L"https://reader.localhost/document") {
         RequestPresentationFallback(presentationRevision);
         return;
     }
@@ -392,7 +460,7 @@ const s = {revision:)JS" << presentationRevision
         << L",alignLeft:" << (presentation.alignLeft ? L"true" : L"false")
         << L",fill:" << (presentation.fillWidth ? L"true" : L"false")
         << LR"JS(};
-if (location.origin !== "https://reader.local" ||
+if (location.origin !== "https://reader.localhost" ||
     location.pathname !== "/document") return false;
 const root = document.documentElement;
 const header = document.querySelector(".reader-toolbar");
@@ -440,9 +508,8 @@ void WebViewHost::NavigateCurrentDocument() {
     if (!webView_) return;
     pageReady_ = false;
     scrollReportsAccepted_ = false;
-    navigationStartPresentationRevision_ = presentationRevision_;
     std::wostringstream uri;
-    uri << L"https://reader.local/document?revision=" << revision_;
+    uri << L"https://reader.localhost/document?revision=" << revision_;
     const HRESULT result = webView_->Navigate(uri.str().c_str());
     if (FAILED(result)) SetFailure(result, L"The rendered Markdown could not be loaded");
     if (controller_) controller_->put_IsVisible(visible_ ? TRUE : FALSE);
@@ -475,9 +542,10 @@ void WebViewHost::PaintPlaceholder() {
     const HDC dc = BeginPaint(hostWindow_, &paint);
     RECT client{};
     GetClientRect(hostWindow_, &client);
-    FillRect(dc, &client, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
+    SetDCBrushColor(dc, PageColor(pendingPresentation_.darkTheme));
+    FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, RGB(78, 86, 101));
+    SetTextColor(dc, pendingPresentation_.darkTheme ? RGB(168, 176, 191) : RGB(78, 86, 101));
     RECT textRect = client;
     InflateRect(&textRect, -32, -32);
     DrawTextW(dc, statusText_.c_str(), -1, &textRect, DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
@@ -492,7 +560,6 @@ void WebViewHost::SetFailure(const HRESULT result, std::wstring context) {
 
 HRESULT WebViewHost::Respond(ICoreWebView2WebResourceRequestedEventArgs* args,
     const std::string_view content, const wchar_t* contentType, const int status, const wchar_t* reason) {
-    if (!args || !environment_) return E_POINTER;
     if (content.size() > std::numeric_limits<UINT>::max()) {
         return HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
     }
@@ -503,12 +570,17 @@ HRESULT WebViewHost::Respond(ICoreWebView2WebResourceRequestedEventArgs* args,
     stream.Attach(SHCreateMemStream(bytes,
         static_cast<UINT>(content.size())));
     if (!stream) return E_OUTOFMEMORY;
+    return Respond(args, stream.Get(), contentType, status, reason);
+}
 
+HRESULT WebViewHost::Respond(ICoreWebView2WebResourceRequestedEventArgs* args,
+    IStream* const content, const wchar_t* contentType, const int status, const wchar_t* reason) {
+    if (!args || !environment_) return E_POINTER;
     std::wstring headers = L"Content-Type: ";
     headers += contentType;
     headers += L"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff";
     ComPtr<ICoreWebView2WebResourceResponse> response;
-    const HRESULT result = environment_->CreateWebResourceResponse(stream.Get(), status, reason,
+    const HRESULT result = environment_->CreateWebResourceResponse(content, status, reason,
         headers.c_str(), &response);
     if (FAILED(result)) return result;
     return args->put_Response(response.Get());
@@ -522,19 +594,19 @@ HRESULT WebViewHost::HandleWebResourceRequested(ICoreWebView2WebResourceRequeste
     const std::wstring uri = TakeCoTaskString(rawUri);
     const std::wstring_view path = StripQueryAndFragment(uri);
 
-    if (path == L"https://reader.local/document") {
+    if (path == L"https://reader.localhost/document") {
         return Respond(args, currentHtml_, L"text/html; charset=utf-8");
     }
-    if (path == L"https://reader.local/reader.css") {
+    if (path == L"https://reader.localhost/reader.css") {
         return Respond(args, resources::kReaderCss, L"text/css; charset=utf-8");
     }
-    if (path == L"https://reader.local/reader.js") {
+    if (path == L"https://reader.localhost/reader.js") {
         return Respond(args, resources::kReaderJs, L"text/javascript; charset=utf-8");
     }
-    if (path == L"https://reader.local/blocked-image.svg") {
+    if (path == L"https://reader.localhost/blocked-image.svg") {
         return Respond(args, resources::kBlockedImageSvg, L"image/svg+xml; charset=utf-8");
     }
-    if (uri.starts_with(L"https://document.local/")) {
+    if (uri.starts_with(L"https://document.localhost/")) {
         return HandleLocalImageRequest(args, uri);
     }
     return Respond(args, "Not found", L"text/plain; charset=utf-8", 404, L"Not Found");
@@ -553,7 +625,7 @@ HRESULT WebViewHost::HandleLocalImageRequest(ICoreWebView2WebResourceRequestedEv
             403, L"Forbidden");
     }
 
-    constexpr std::wstring_view prefix = L"https://document.local/";
+    constexpr std::wstring_view prefix = L"https://document.localhost/";
     const std::wstring_view withoutOrigin = uri.substr(prefix.size());
     const auto resolved = ResolveSafeRelativePath(documentDirectory_, WideToUtf8(withoutOrigin));
     if (!resolved) {
@@ -578,15 +650,14 @@ HRESULT WebViewHost::HandleLocalImageRequest(ICoreWebView2WebResourceRequestedEv
             413, L"Content Too Large");
     }
 
-    std::ifstream input(*resolved, std::ios::binary);
-    if (!input) return Respond(args, "Image not found", L"text/plain; charset=utf-8", 404, L"Not Found");
-    std::string bytes(static_cast<std::size_t>(size), '\0');
-    if (!bytes.empty()) {
-        input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!input) return Respond(args, "Image read failed", L"text/plain; charset=utf-8", 500,
-            L"Internal Server Error");
+    // Stream from the file rather than reading it all on the UI thread and
+    // then copying it into a memory stream.
+    ComPtr<IStream> stream;
+    if (FAILED(SHCreateStreamOnFileEx(resolved->c_str(), STGM_READ | STGM_SHARE_DENY_NONE,
+            FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &stream)) || !stream) {
+        return Respond(args, "Image not found", L"text/plain; charset=utf-8", 404, L"Not Found");
     }
-    return Respond(args, bytes, contentType);
+    return Respond(args, stream.Get(), contentType);
 }
 
 HRESULT WebViewHost::HandleNavigationStarting(ICoreWebView2NavigationStartingEventArgs* args) {
@@ -594,7 +665,7 @@ HRESULT WebViewHost::HandleNavigationStarting(ICoreWebView2NavigationStartingEve
     wchar_t* rawUri = nullptr;
     if (FAILED(args->get_Uri(&rawUri))) return S_OK;
     const std::wstring uri = TakeCoTaskString(rawUri);
-    if (StripQueryAndFragment(uri) == L"https://reader.local/document") {
+    if (StripQueryAndFragment(uri) == L"https://reader.localhost/document") {
         UINT64 navigationId = 0;
         if (SUCCEEDED(args->get_NavigationId(&navigationId))) {
             pageReady_ = false;
@@ -606,14 +677,7 @@ HRESULT WebViewHost::HandleNavigationStarting(ICoreWebView2NavigationStartingEve
     if (uri == L"about:blank") return S_OK;
 
     args->put_Cancel(TRUE);
-    constexpr std::wstring_view localPrefix = L"https://document.local/";
-    if (uri.starts_with(localPrefix)) {
-        if (callbacks_.onLocalNavigation) {
-            callbacks_.onLocalNavigation(WideToUtf8(uri.substr(localPrefix.size())));
-        }
-    } else if (IsExternalScheme(uri) && callbacks_.onExternalNavigation) {
-        callbacks_.onExternalNavigation(uri);
-    }
+    OpenLinkLater(uri);
     return S_OK;
 }
 
@@ -621,18 +685,31 @@ HRESULT WebViewHost::HandleNewWindowRequested(ICoreWebView2NewWindowRequestedEve
     if (!args) return E_POINTER;
     args->put_Handled(TRUE);
     wchar_t* rawUri = nullptr;
-    if (SUCCEEDED(args->get_Uri(&rawUri))) {
-        const std::wstring uri = TakeCoTaskString(rawUri);
-        constexpr std::wstring_view localPrefix = L"https://document.local/";
-        if (uri.starts_with(localPrefix)) {
-            if (callbacks_.onLocalNavigation) {
-                callbacks_.onLocalNavigation(WideToUtf8(uri.substr(localPrefix.size())));
-            }
-        } else if (IsExternalScheme(uri) && callbacks_.onExternalNavigation) {
-            callbacks_.onExternalNavigation(uri);
-        }
-    }
+    if (SUCCEEDED(args->get_Uri(&rawUri))) OpenLinkLater(TakeCoTaskString(rawUri));
     return S_OK;
+}
+
+void WebViewHost::OpenLinkLater(const std::wstring& uri) {
+    // Opening a link can show an error box or start another program.
+    constexpr std::wstring_view localPrefix = L"https://document.localhost/";
+    if (uri.starts_with(localPrefix)) {
+        if (callbacks_.onLocalNavigation) {
+            Defer([this, url = WideToUtf8(std::wstring_view(uri).substr(localPrefix.size()))] {
+                callbacks_.onLocalNavigation(url);
+            });
+        }
+    } else if (IsExternalScheme(uri) && callbacks_.onExternalNavigation) {
+        Defer([this, uri] { callbacks_.onExternalNavigation(uri); });
+    }
+}
+
+void WebViewHost::Defer(std::function<void()> action) {
+    // WebView2 does not support modal UI or nested message loops inside its
+    // event handlers, so dialogs, saves, and shell launches run once the
+    // current handler has returned.
+    if (!hostWindow_ || !action) return;
+    deferred_.push_back(std::move(action));
+    PostMessageW(hostWindow_, kDeferredMessage, 0, 0);
 }
 
 HRESULT WebViewHost::HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
@@ -640,7 +717,7 @@ HRESULT WebViewHost::HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* 
     wchar_t* rawSource = nullptr;
     if (FAILED(args->get_Source(&rawSource))) return S_OK;
     const std::wstring source = TakeCoTaskString(rawSource);
-    if (StripQueryAndFragment(source) != L"https://reader.local/document") return S_OK;
+    if (StripQueryAndFragment(source) != L"https://reader.localhost/document") return S_OK;
 
     wchar_t* rawMessage = nullptr;
     if (FAILED(args->TryGetWebMessageAsString(&rawMessage))) return S_OK;
@@ -673,11 +750,11 @@ HRESULT WebViewHost::HandleWebMessage(ICoreWebView2WebMessageReceivedEventArgs* 
             // Ignore malformed messages from the embedded page.
         }
     } else if (message == L"exit") {
-        if (callbacks_.onExit) callbacks_.onExit();
+        Defer(callbacks_.onExit);
     } else if (message == L"save") {
-        if (callbacks_.onSave) callbacks_.onSave();
+        Defer(callbacks_.onSave);
     } else if (message == L"save-as") {
-        if (callbacks_.onSaveAs) callbacks_.onSaveAs();
+        Defer(callbacks_.onSaveAs);
     }
     return S_OK;
 }
@@ -695,20 +772,48 @@ HRESULT WebViewHost::HandleAccelerator(ICoreWebView2AcceleratorKeyPressedEventAr
     return S_OK;
 }
 
+// Recovery follows https://learn.microsoft.com/microsoft-edge/webview2/concepts/process-related-events;
+// other failure kinds recover on their own.
+HRESULT WebViewHost::HandleProcessFailed(ICoreWebView2ProcessFailedEventArgs* args) {
+    COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+    if (!args || FAILED(args->get_ProcessFailedKind(&kind))) return S_OK;
+    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+        // The browser closed this control; it has to be created again.
+        Defer([this] { RecreateWebView(); });
+    } else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+        // The page now shows an error page. A hidden reader renders again
+        // when it is next shown; a visible one does so now.
+        pageReady_ = false;
+        if (visible_ && callbacks_.onRefreshRequested) Defer([this] { callbacks_.onRefreshRequested(true); });
+    }
+    return S_OK;
+}
+
+void WebViewHost::RecreateWebView() {
+    WebViewEnvironment::Instance().Discard(environment_.Get());
+    if (controller_) controller_->Close();
+    webView_.Reset();
+    controller_.Reset();
+    environment_.Reset();
+    initializationStarted_ = false;
+    pageReady_ = false;
+    pdfInProgress_ = false; // its completion will never arrive
+    statusText_ = L"Restarting Markdown Reader…";
+    if (hostWindow_) InvalidateRect(hostWindow_, nullptr, FALSE);
+    // A hidden reader starts again on its next ShowDocument().
+    if (visible_) EnsureInitialized();
+}
+
 bool WebViewHost::DispatchShortcut(const UINT virtualKey) {
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     if (virtualKey == VK_ESCAPE || (ctrl && alt && virtualKey == 'M')) {
-        if (callbacks_.onExit) callbacks_.onExit();
+        Defer(callbacks_.onExit);
         return true;
     }
     if (ctrl && !alt && virtualKey == 'S') {
-        if (shift) {
-            if (callbacks_.onSaveAs) callbacks_.onSaveAs();
-        } else if (callbacks_.onSave) {
-            callbacks_.onSave();
-        }
+        Defer(shift ? callbacks_.onSaveAs : callbacks_.onSave);
         return true;
     }
     return false;
@@ -730,7 +835,11 @@ HRESULT WebViewHost::ExportPdf(const std::filesystem::path& destination,
                 const auto state = lifetime.lock();
                 if (state && state->owner) {
                     state->owner->pdfInProgress_ = false;
-                    if (completion) completion(result, successful != FALSE);
+                    if (completion) {
+                        state->owner->Defer([completion, result, successful] {
+                            completion(result, successful != FALSE);
+                        });
+                    }
                 }
                 return S_OK;
             }).Get());
