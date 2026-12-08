@@ -10,3 +10,4 @@ CMakeUserPresets.json
 __pycache__/
 cmake-4.4.0/
 .serena/
+.impeccable/hook.cache.json

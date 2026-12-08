@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "resources/reader.css"
+        ],
+        "createdAt": "2026-12-07T14:45:17.782Z",
+        "reason": "Claude decided: the blockquote left rule is the standard Markdown quotation style (as on GitHub) in this Markdown renderer; existing intentional design. The other flagged rule (.admonition) was unused and deleted."
+      }
+    ]
+  }
+}
